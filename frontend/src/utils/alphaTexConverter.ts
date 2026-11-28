@@ -102,21 +102,26 @@ export function buildRegularizedMeasureBounds(
   }));
 }
 
-export function audioTimeToAlphaTabTick(
+export function audioTimeToBarProgress(
   timeSec: number,
-  barBounds: MeasureBound[],
-  maxScoreTick?: number
-): number {
-  if (!barBounds || barBounds.length === 0) return 0;
-  if (timeSec <= barBounds[0].startSec) return 0;
+  barBounds: MeasureBound[]
+): { barIndex: number; frac: number } {
+  if (!barBounds || barBounds.length === 0) {
+    return { barIndex: 0, frac: 0 };
+  }
+  if (timeSec <= barBounds[0].startSec) {
+    return { barIndex: 0, frac: 0 };
+  }
 
-  const last = barBounds[barBounds.length - 1];
-  const cap = maxScoreTick && maxScoreTick > 0 ? maxScoreTick : last.endTick;
-  if (timeSec >= last.endSec) return cap;
+  const lastIdx = barBounds.length - 1;
+  const last = barBounds[lastIdx];
+  if (timeSec >= last.endSec) {
+    return { barIndex: lastIdx, frac: 1 };
+  }
 
   let lo = 0;
-  let hi = barBounds.length - 1;
-  let matched = last;
+  let hi = lastIdx;
+  let matchedIdx = lastIdx;
   while (lo <= hi) {
     const mid = (lo + hi) >> 1;
     const b = barBounds[mid];
@@ -125,13 +130,27 @@ export function audioTimeToAlphaTabTick(
     } else if (timeSec >= b.endSec) {
       lo = mid + 1;
     } else {
-      matched = b;
+      matchedIdx = mid;
       break;
     }
   }
 
+  const matched = barBounds[matchedIdx];
   const barDur = Math.max(0.05, matched.endSec - matched.startSec);
   const frac = Math.max(0, Math.min(1, (timeSec - matched.startSec) / barDur));
+  return { barIndex: matchedIdx, frac };
+}
+
+export function audioTimeToAlphaTabTick(
+  timeSec: number,
+  barBounds: MeasureBound[],
+  maxScoreTick?: number
+): number {
+  if (!barBounds || barBounds.length === 0) return 0;
+  const last = barBounds[barBounds.length - 1];
+  const cap = maxScoreTick && maxScoreTick > 0 ? maxScoreTick : last.endTick;
+  const { barIndex, frac } = audioTimeToBarProgress(timeSec, barBounds);
+  const matched = barBounds[barIndex];
   const rawTick = Math.floor(matched.startTick + frac * (matched.endTick - matched.startTick));
   return Math.max(0, Math.min(cap, rawTick));
 }
@@ -205,7 +224,7 @@ export function convertNotesToAlphaTexWithBounds(
   isGroundTruth: boolean = false,
   beats: number[] = [],
   downbeats: number[] = []
-): { tex: string; barBounds: MeasureBound[] } {
+): { tex: string; barBounds: MeasureBound[]; effectiveTempo: number } {
   const safeTempo = Math.max(40, Math.min(240, Math.round(tempo || 120)));
   const beatDur = 60.0 / safeTempo;
   const measureDur = 4.0 * beatDur;
@@ -215,11 +234,29 @@ export function convertNotesToAlphaTexWithBounds(
 
   const barBounds = buildRegularizedMeasureBounds(effectiveDur, safeTempo, downbeats, isGroundTruth);
 
+  // Reconcile detected BPM with actual regularized measure durations (fixes double-time BPM drift during synth playback)
+  let effectiveTempo = safeTempo;
+  if (!isGroundTruth && barBounds.length >= 2) {
+    const sampleBars = barBounds.slice(0, barBounds.length > 2 ? -1 : barBounds.length);
+    const durs = sampleBars
+      .map((b) => b.endSec - b.startSec)
+      .filter((d) => d > 0.4)
+      .sort((a, b) => a - b);
+    if (durs.length > 0) {
+      const mid = durs.length >> 1;
+      const medDur = durs.length % 2 === 1 ? durs[mid] : 0.5 * (durs[mid - 1] + durs[mid]);
+      const barBpm = Math.max(40, Math.min(240, Math.round(240.0 / medDur)));
+      if (Math.abs(safeTempo - barBpm) >= 18) {
+        effectiveTempo = barBpm;
+      }
+    }
+  }
+
   const startMeasureNum = isGroundTruth ? 45 : 1;
   const lines: string[] = [
     `\\title "${title.replace(/"/g, "'")}"`,
     `\\artist "${artist}"`,
-    `\\tempo ${safeTempo}`,
+    `\\tempo ${effectiveTempo}`,
     `\\tuning (E4 B3 G3 D3 A2 E2)`,
     ``,
   ];
@@ -338,7 +375,7 @@ export function convertNotesToAlphaTexWithBounds(
     lines.push(`${tokens.join(' ')} |`);
   });
 
-  return { tex: lines.join('\n'), barBounds };
+  return { tex: lines.join('\n'), barBounds, effectiveTempo };
 }
 
 export function convertNotesToAlphaTex(

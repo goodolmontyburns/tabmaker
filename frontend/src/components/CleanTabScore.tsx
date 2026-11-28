@@ -1,6 +1,10 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { jsPDF } from 'jspdf';
-import { convertNotesToAlphaTex } from '../utils/alphaTexConverter';
+import {
+  audioTimeToBarProgress,
+  buildRegularizedMeasureBounds,
+  convertNotesToAlphaTex,
+} from '../utils/alphaTexConverter';
 
 export interface NoteItem {
   id: string;
@@ -61,12 +65,17 @@ export const CleanTabScore: React.FC<CleanTabScoreProps> = ({
   const synthStartRef = useRef<number>(0);
   const synthOffsetRef = useRef<number>(0);
   const scheduledNotesRef = useRef<Set<string>>(new Set());
+  const isPlayingSynthRef = useRef<boolean>(false);
 
   const safeTempo = isGroundTruth ? 131 : Math.max(40, Math.min(240, Math.round(tempo || 120)));
   const measureDur = (60.0 / safeTempo) * 4.0;
   const maxNoteTime = notes.reduce((max, n) => Math.max(max, n.t + n.d), 0);
   const effectiveDuration = Math.max(duration > 0 ? duration : 0, maxNoteTime, 4.0);
-  const totalMeasures = isGroundTruth ? 25 : Math.max(1, Math.ceil(effectiveDuration / measureDur));
+  const barBounds = useMemo(
+    () => buildRegularizedMeasureBounds(effectiveDuration, safeTempo, downbeats, isGroundTruth),
+    [effectiveDuration, safeTempo, downbeats, isGroundTruth]
+  );
+  const totalMeasures = barBounds.length;
   const startMeasureNumber = isGroundTruth ? 45 : 1;
 
   const paddingLeft = 45;
@@ -91,12 +100,11 @@ export const CleanTabScore: React.FC<CleanTabScoreProps> = ({
   const updatePlayhead = (t: number) => {
     if (!playheadRef.current) return;
     const clampedT = Math.max(0, Math.min(effectiveDuration, t));
-    const m = Math.min(totalMeasures - 1, Math.floor(clampedT / measureDur));
+    const { barIndex: m, frac } = audioTimeToBarProgress(clampedT, barBounds);
     const rowIndex = Math.floor(m / measuresPerRow);
     const localM = m % measuresPerRow;
-    const tLocal = clampedT - m * measureDur;
 
-    const x = paddingLeft + localM * measureWidth + (tLocal / measureDur) * measureWidth;
+    const x = paddingLeft + localM * measureWidth + frac * measureWidth;
     const yStart = rowIndex * rowHeight + tabTop - 10;
     const yEnd = yStart + 5 * stringSpacing + stemHeight + 14;
 
@@ -153,7 +161,7 @@ export const CleanTabScore: React.FC<CleanTabScoreProps> = ({
       audio.removeEventListener('ended', onPause);
       audio.removeEventListener('seeked', onSeeked);
     };
-  }, [audioRef?.current, effectiveDuration, measureDur, totalMeasures]);
+  }, [audioRef?.current, effectiveDuration, measureDur, totalMeasures, barBounds]);
 
   const toggleMidiPlayback = () => {
     if (isPlayingSynth) {
@@ -173,41 +181,53 @@ export const CleanTabScore: React.FC<CleanTabScoreProps> = ({
       audioContextRef.current = new AudioCtx();
     }
     const ctx = audioContextRef.current;
-    if (ctx.state === 'suspended') {
-      ctx.resume();
-    }
 
+    const startOffset = activeTime >= effectiveDuration - 0.25 ? 0 : activeTime;
+    isPlayingSynthRef.current = true;
     setIsPlayingSynth(true);
-    synthStartRef.current = ctx.currentTime;
-    synthOffsetRef.current = activeTime >= effectiveDuration ? 0 : activeTime;
     scheduledNotesRef.current.clear();
 
-    const synthLoop = () => {
-      if (!audioContextRef.current) return;
-      const currentSynthT = synthOffsetRef.current + (audioContextRef.current.currentTime - synthStartRef.current);
-      updatePlayhead(currentSynthT);
-      setActiveTime(currentSynthT);
+    const beginPlayback = () => {
+      if (!isPlayingSynthRef.current || !audioContextRef.current) return;
+      synthStartRef.current = ctx.currentTime;
+      synthOffsetRef.current = startOffset;
 
-      if (currentSynthT >= effectiveDuration) {
-        stopMidiSynth();
-        return;
-      }
+      const synthLoop = () => {
+        if (!isPlayingSynthRef.current || !audioContextRef.current) return;
+        const currentSynthT = synthOffsetRef.current + (audioContextRef.current.currentTime - synthStartRef.current);
+        const outLatSec = (audioContextRef.current.baseLatency || 0) + ((audioContextRef.current as any).outputLatency || 0);
+        const visualT = Math.max(0, currentSynthT - outLatSec);
+        updatePlayhead(visualT);
+        setActiveTime(visualT);
 
-      notes.forEach((n) => {
-        if (n.t >= currentSynthT && n.t < currentSynthT + 0.12 && !scheduledNotesRef.current.has(n.id)) {
-          scheduledNotesRef.current.add(n.id);
-          playPluck(n, Math.max(0, n.t - currentSynthT));
+        if (currentSynthT >= effectiveDuration) {
+          stopMidiSynth();
+          return;
         }
-      });
 
+        notes.forEach((n) => {
+          if (n.t >= currentSynthT - 0.025 && n.t < currentSynthT + 0.12 && !scheduledNotesRef.current.has(n.id)) {
+            scheduledNotesRef.current.add(n.id);
+            playPluck(n, Math.max(0, n.t - currentSynthT));
+          }
+        });
+
+        animFrameRef.current = requestAnimationFrame(synthLoop);
+      };
+
+      cancelAnim();
       animFrameRef.current = requestAnimationFrame(synthLoop);
     };
 
-    cancelAnim();
-    animFrameRef.current = requestAnimationFrame(synthLoop);
+    const resumePromise = ctx.state === 'suspended' ? ctx.resume() : Promise.resolve();
+    resumePromise.then(beginPlayback).catch((e) => {
+      console.warn('AudioContext resume failed:', e);
+      stopMidiSynth();
+    });
   };
 
   const stopMidiSynth = () => {
+    isPlayingSynthRef.current = false;
     cancelAnim();
     setIsPlayingSynth(false);
     scheduledNotesRef.current.clear();
@@ -303,7 +323,10 @@ export const CleanTabScore: React.FC<CleanTabScoreProps> = ({
 
     const inMeasureX = rowLocalX - localM * measureWidth;
     const frac = Math.max(0, Math.min(1, inMeasureX / measureWidth));
-    const targetT = m * measureDur + frac * measureDur;
+    const bound = barBounds[Math.min(barBounds.length - 1, Math.max(0, m))];
+    const targetT = bound
+      ? bound.startSec + frac * Math.max(0.05, bound.endSec - bound.startSec)
+      : m * measureDur + frac * measureDur;
 
     setActiveTime(targetT);
     updatePlayhead(targetT);
@@ -375,12 +398,11 @@ export const CleanTabScore: React.FC<CleanTabScoreProps> = ({
     const chord = notes.filter((other) => Math.abs(other.t - n.t) <= 0.055);
     chord.forEach((c) => processedNoteIds.add(c.id));
 
-    const m = Math.min(totalMeasures - 1, Math.floor(n.t / measureDur));
+    const { barIndex: m, frac } = audioTimeToBarProgress(n.t, barBounds);
     const rowIndex = Math.floor(m / measuresPerRow);
     const localM = m % measuresPerRow;
-    const tLocal = n.t - m * measureDur;
 
-    const x = paddingLeft + localM * measureWidth + (tLocal / measureDur) * measureWidth;
+    const x = paddingLeft + localM * measureWidth + frac * measureWidth;
     const rowY = rowIndex * rowHeight;
     const y = rowY + tabTop + (n.s - 1) * stringSpacing;
 

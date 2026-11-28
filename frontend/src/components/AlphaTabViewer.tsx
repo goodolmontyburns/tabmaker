@@ -34,10 +34,23 @@ export const AlphaTabViewer: React.FC<AlphaTabViewerProps> = ({
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const apiRef = useRef<alphaTab.AlphaTabApi | null>(null);
+  const cursorsRef = useRef<{ barCursor?: any; beatCursor?: any } | null>(null);
+  const trackSetRef = useRef<Set<number>>(new Set([0]));
   const scoreEndTickRef = useRef<number>(0);
   const pendingSynthPlayRef = useRef<boolean>(false);
-  const didInitTexRef = useRef<boolean>(false);
+  const lastLoadedTexRef = useRef<string>('');
   const isSynthPlayingRef = useRef<boolean>(false);
+  const synthStartingRef = useRef<boolean>(false);
+  const isAudioPlayingRef = useRef<boolean>(false);
+  const synthRafRef = useRef<number>(0);
+  const synthClockRef = useRef<{
+    tick: number;
+    timeMs: number;
+    endTick: number;
+    perfNow: number;
+    tempo: number;
+    active: boolean;
+  }>({ tick: 0, timeMs: 0, endTick: 0, perfNow: 0, tempo: 120, active: false });
 
   const [activeTabMode, setActiveTabMode] = useState<'official' | 'transcribed'>(
     isGroundTruth ? 'official' : 'transcribed'
@@ -50,11 +63,12 @@ export const AlphaTabViewer: React.FC<AlphaTabViewerProps> = ({
 
   const safeTempo = isGroundTruth ? 131 : Math.max(40, Math.min(240, Math.round(tempo || 120)));
 
-  const { tex: currentAlphaTex, barBounds } = useMemo(() => {
+  const { tex: currentAlphaTex, barBounds, effectiveTempo } = useMemo(() => {
     if (isGroundTruth && activeTabMode === 'official') {
       return {
         tex: OFFICIAL_CLAPTON_ALPHATEX,
         barBounds: buildRegularizedMeasureBounds(duration > 0 ? duration : 44.0, 131, [], true),
+        effectiveTempo: 131,
       };
     }
     return convertNotesToAlphaTexWithBounds(
@@ -71,6 +85,47 @@ export const AlphaTabViewer: React.FC<AlphaTabViewerProps> = ({
 
   const barBoundsRef = useRef<MeasureBound[]>(barBounds);
   barBoundsRef.current = barBounds;
+  const effectiveTempoRef = useRef<number>(effectiveTempo);
+  effectiveTempoRef.current = effectiveTempo;
+
+  const placeCursorAtTick = (tick: number) => {
+    const api = apiRef.current;
+    if (!api) return;
+    const cursors = cursorsRef.current;
+    const lookup = api.tickCache?.findBeat(trackSetRef.current, Math.max(0, tick));
+    if (!lookup?.beat) return;
+    const beatBounds = api.boundsLookup?.findBeat(lookup.beat);
+    if (!beatBounds) return;
+
+    const barMasterBounds = beatBounds.barBounds.masterBarBounds;
+    const barVisual = barMasterBounds.visualBounds;
+
+    if (cursors?.barCursor) {
+      cursors.barCursor.setBounds(barVisual.x, barVisual.y, barVisual.w, barVisual.h);
+    }
+
+    if (cursors?.beatCursor) {
+      const startX = beatBounds.onNotesX;
+      let endX = Math.max(startX, beatBounds.realBounds.x + beatBounds.realBounds.w);
+      const nextBeat = lookup.nextBeat?.beat;
+      if (nextBeat) {
+        const nextBounds = api.boundsLookup?.findBeat(nextBeat);
+        if (
+          nextBounds &&
+          nextBounds.barBounds.masterBarBounds.staffSystemBounds === barMasterBounds.staffSystemBounds &&
+          nextBounds.onNotesX >= startX
+        ) {
+          endX = nextBounds.onNotesX;
+        }
+      }
+      const tickDur = Math.max(1, lookup.tickDuration || (lookup.end - lookup.start));
+      const ratio = Math.max(0, Math.min(1, (tick - lookup.start) / tickDur));
+      const exactX = startX + (endX - startX) * ratio;
+
+      cursors.beatCursor.transitionToX(0, exactX);
+      cursors.beatCursor.setBounds(exactX, barVisual.y, 1, barVisual.h);
+    }
+  };
 
   useEffect(() => {
     if (!containerRef.current) return;
@@ -79,14 +134,25 @@ export const AlphaTabViewer: React.FC<AlphaTabViewerProps> = ({
     settings.core.engine = 'svg';
     settings.core.fontDirectory = '/font/';
     settings.core.useWorkers = false;
+    settings.core.enableLazyLoading = false;
     settings.core.tex = true;
     settings.display.layoutMode = alphaTab.LayoutMode.Page;
     settings.display.staveProfile = alphaTab.StaveProfile.ScoreTab;
     settings.player.playerMode = alphaTab.PlayerMode.EnabledSynthesizer;
     settings.player.enableCursor = true;
-    settings.player.enableAnimatedBeatCursor = true;
+    settings.player.enableAnimatedBeatCursor = false;
+    settings.player.scrollMode = alphaTab.ScrollMode.OffScreen;
+    settings.player.scrollOffsetY = -80;
     settings.player.soundFont = '/soundfont/sonivox.sf2';
     settings.player.scrollElement = 'html,body';
+
+    const stopSynthLoop = () => {
+      if (synthRafRef.current) {
+        cancelAnimationFrame(synthRafRef.current);
+        synthRafRef.current = 0;
+      }
+      synthClockRef.current.active = false;
+    };
 
     try {
       if (apiRef.current) {
@@ -96,6 +162,38 @@ export const AlphaTabViewer: React.FC<AlphaTabViewerProps> = ({
       const api = new alphaTab.AlphaTabApi(containerRef.current, settings);
       apiRef.current = api;
 
+      // Custom cursor handler gives our 60 FPS latency-compensated loop sole control of the red line
+      // Note: Do NOT clear cursorsRef inside onDetach (alphaTab 1.8.1 calls onDetach instead of onAttach in set customCursorHandler)
+      api.customCursorHandler = {
+        onAttach(cursors) {
+          cursorsRef.current = cursors;
+        },
+        onDetach() {
+          // Intentionally keep cursorsRef.current valid; cleared on component unmount
+        },
+        placeBarCursor(barCursor, beatBounds) {
+          if (!cursorsRef.current?.barCursor) {
+            cursorsRef.current = { ...(cursorsRef.current || {}), barCursor };
+          }
+          if (isSynthPlayingRef.current || isAudioPlayingRef.current) return;
+          const barVisual = beatBounds.barBounds.masterBarBounds.visualBounds;
+          barCursor.setBounds(barVisual.x, barVisual.y, barVisual.w, barVisual.h);
+        },
+        placeBeatCursor(beatCursor, beatBounds, startBeatX) {
+          if (!cursorsRef.current?.beatCursor) {
+            cursorsRef.current = { ...(cursorsRef.current || {}), beatCursor };
+          }
+          if (isSynthPlayingRef.current || isAudioPlayingRef.current) return;
+          const barVisual = beatBounds.barBounds.masterBarBounds.visualBounds;
+          const x = Number.isFinite(startBeatX) ? startBeatX : beatBounds.onNotesX;
+          beatCursor.transitionToX(0, x);
+          beatCursor.setBounds(x, barVisual.y, 1, barVisual.h);
+        },
+        transitionBeatCursor() {
+          // Disabled: driven cleanly frame-by-frame by placeCursorAtTick
+        },
+      };
+
       api.scoreLoaded.on((score) => {
         setRenderError(null);
         if (score && score.masterBars && score.masterBars.length > 0) {
@@ -104,50 +202,103 @@ export const AlphaTabViewer: React.FC<AlphaTabViewerProps> = ({
         }
       });
 
+      api.postRenderFinished.on(() => {
+        if (!isSynthPlayingRef.current && !isAudioPlayingRef.current) {
+          placeCursorAtTick(0);
+        }
+      });
+
       api.playerReady.on(() => {
         setIsSynthReady(true);
         if (pendingSynthPlayRef.current) {
           pendingSynthPlayRef.current = false;
+          synthStartingRef.current = true;
           api.playPause();
         }
       });
 
       api.player?.soundFontLoadFailed.on((e: any) => {
         pendingSynthPlayRef.current = false;
+        synthStartingRef.current = false;
         setRenderError(`SoundFont failed to load: ${e?.message || e}`);
       });
 
       api.error.on((err: any) => {
         console.error('AlphaTab API Error:', err);
         pendingSynthPlayRef.current = false;
+        synthStartingRef.current = false;
         const diag = err?.cause?.parserDiagnostics?.items?.[0]?.message;
         setRenderError(diag ? `${err.message}: ${diag}` : (err?.message || 'AlphaTab render error'));
       });
+
+      api.playerPositionChanged.on((args) => {
+        synthClockRef.current = {
+          tick: args.currentTick,
+          timeMs: args.currentTime,
+          endTick: args.endTick || scoreEndTickRef.current,
+          perfNow: performance.now(),
+          tempo: args.modifiedTempo || effectiveTempoRef.current || 120,
+          active: true,
+        };
+      });
+
+      const runSynthLoop = () => {
+        if (!isSynthPlayingRef.current || !apiRef.current) {
+          synthRafRef.current = 0;
+          return;
+        }
+        const clock = synthClockRef.current;
+        if (clock.active) {
+          const playerAny = (apiRef.current as any).player;
+          const ctx = (playerAny?._output?.context || playerAny?.output?.context) as AudioContext | undefined;
+          const outLatMs = ctx ? ((ctx.baseLatency || 0) + (ctx.outputLatency || 0)) * 1000 : 25;
+          const dtMs = Math.max(0, Math.min(80, performance.now() - clock.perfNow));
+          const deltaMs = dtMs - outLatMs;
+          const ticksPerMs = (960 * Math.max(20, clock.tempo)) / 60000;
+          const maxTick = clock.endTick || scoreEndTickRef.current || Infinity;
+          const audibleTick = Math.max(0, Math.min(maxTick, clock.tick + deltaMs * ticksPerMs));
+          placeCursorAtTick(audibleTick);
+        }
+        synthRafRef.current = requestAnimationFrame(runSynthLoop);
+      };
 
       api.playerStateChanged.on((args) => {
         const playing = args.state === alphaTab.synth.PlayerState.Playing;
         isSynthPlayingRef.current = playing;
         setIsSynthPlaying(playing);
+        if (playing) {
+          synthStartingRef.current = false;
+          if (synthRafRef.current) cancelAnimationFrame(synthRafRef.current);
+          synthRafRef.current = requestAnimationFrame(runSynthLoop);
+        } else {
+          synthStartingRef.current = false;
+          stopSynthLoop();
+        }
       });
 
       api.tex(currentAlphaTex);
+      lastLoadedTexRef.current = currentAlphaTex;
     } catch (err: any) {
       console.error('Error initializing AlphaTab:', err);
       setRenderError(err?.message || 'Failed to initialize AlphaTab');
     }
 
     return () => {
+      stopSynthLoop();
       if (apiRef.current) {
         apiRef.current.destroy();
         apiRef.current = null;
       }
+      cursorsRef.current = null;
+      lastLoadedTexRef.current = '';
       isSynthPlayingRef.current = false;
+      synthStartingRef.current = false;
       setIsSynthPlaying(false);
       setIsSynthReady(false);
     };
   }, []);
 
-  // Sync AlphaTab cursor continuously with HTML <audio> playback
+  // Sync AlphaTab cursor continuously with HTML <audio> playback without mutating AlphaSynth worker tickPosition
   useEffect(() => {
     const audio = audioRef?.current;
     if (!audio) return;
@@ -155,35 +306,31 @@ export const AlphaTabViewer: React.FC<AlphaTabViewerProps> = ({
     let rafId = 0;
 
     const syncCursorToAudio = () => {
-      if (isSynthPlayingRef.current) return;
-      const api = apiRef.current;
-      if (api) {
-        const tick = audioTimeToAlphaTabTick(
-          audio.currentTime,
-          barBoundsRef.current,
-          scoreEndTickRef.current > 0 ? scoreEndTickRef.current : undefined
-        );
-        try {
-          api.tickPosition = tick;
-        } catch {
-          // Ignore while player initializes
-        }
-      }
+      if (isSynthPlayingRef.current || synthStartingRef.current) return;
+      const tick = audioTimeToAlphaTabTick(
+        audio.currentTime,
+        barBoundsRef.current,
+        scoreEndTickRef.current > 0 ? scoreEndTickRef.current : undefined
+      );
+      placeCursorAtTick(tick);
       if (!audio.paused && !audio.ended) {
         rafId = requestAnimationFrame(syncCursorToAudio);
       }
     };
 
     const handlePlay = () => {
+      isAudioPlayingRef.current = true;
       setIsAudioPlaying(true);
       if (rafId) cancelAnimationFrame(rafId);
       rafId = requestAnimationFrame(syncCursorToAudio);
     };
     const handlePause = () => {
+      isAudioPlayingRef.current = false;
       setIsAudioPlaying(false);
       if (rafId) cancelAnimationFrame(rafId);
     };
     const handleSeeked = () => {
+      if (isSynthPlayingRef.current || synthStartingRef.current) return;
       syncCursorToAudio();
     };
 
@@ -191,30 +338,29 @@ export const AlphaTabViewer: React.FC<AlphaTabViewerProps> = ({
     audio.addEventListener('pause', handlePause);
     audio.addEventListener('ended', handlePause);
     audio.addEventListener('seeked', handleSeeked);
-    audio.addEventListener('timeupdate', handleSeeked);
     if (!audio.paused && !audio.ended) {
       handlePlay();
     }
 
     return () => {
       if (rafId) cancelAnimationFrame(rafId);
+      isAudioPlayingRef.current = false;
       audio.removeEventListener('play', handlePlay);
       audio.removeEventListener('pause', handlePause);
       audio.removeEventListener('ended', handlePause);
       audio.removeEventListener('seeked', handleSeeked);
-      audio.removeEventListener('timeupdate', handleSeeked);
     };
   }, [audioRef?.current, duration]);
 
   useEffect(() => {
-    if (!didInitTexRef.current) {
-      didInitTexRef.current = true;
+    if (lastLoadedTexRef.current === currentAlphaTex) {
       return;
     }
     if (apiRef.current) {
       try {
         setRenderError(null);
         apiRef.current.tex(currentAlphaTex);
+        lastLoadedTexRef.current = currentAlphaTex;
       } catch (err: any) {
         console.error('Error rendering AlphaTex:', err);
         setRenderError(err?.message || 'AlphaTex parse error');
@@ -229,11 +375,14 @@ export const AlphaTabViewer: React.FC<AlphaTabViewerProps> = ({
     const audio = audioRef?.current;
     if (audio && audio.src && audio.src.length > 0) {
       if (audio.paused) {
+        isAudioPlayingRef.current = true;
         audio.play().then(() => setIsAudioPlaying(true)).catch((e) => {
+          isAudioPlayingRef.current = false;
           console.warn('Audio play failed:', e);
         });
       } else {
         audio.pause();
+        isAudioPlayingRef.current = false;
         setIsAudioPlaying(false);
       }
     }
@@ -243,12 +392,21 @@ export const AlphaTabViewer: React.FC<AlphaTabViewerProps> = ({
     const audio = audioRef?.current;
     if (audio && !audio.paused) {
       audio.pause();
+      isAudioPlayingRef.current = false;
       setIsAudioPlaying(false);
     }
     const api = apiRef.current;
     if (!api) return;
     if (api.isReadyForPlayback) {
       pendingSynthPlayRef.current = false;
+      if (!isSynthPlayingRef.current) {
+        synthStartingRef.current = true;
+        if (scoreEndTickRef.current > 0 && api.tickPosition >= scoreEndTickRef.current - 120) {
+          api.tickPosition = 0;
+        }
+      } else {
+        synthStartingRef.current = false;
+      }
       api.playPause();
     } else {
       pendingSynthPlayRef.current = !pendingSynthPlayRef.current;
@@ -296,7 +454,7 @@ export const AlphaTabViewer: React.FC<AlphaTabViewerProps> = ({
               {title}
             </h3>
             <span style={{ fontSize: '0.85rem', color: '#64748b' }}>
-              Key: <strong>{songKey}</strong> | Tempo: <strong>{safeTempo} BPM</strong> | Standard 4/4 {duration > 0 ? `| Duration: ${duration.toFixed(1)}s` : ''}
+              Key: <strong>{songKey}</strong> | Tempo: <strong>{effectiveTempo} BPM</strong> | Standard 4/4 {duration > 0 ? `| Duration: ${duration.toFixed(1)}s` : ''}
             </span>
           </div>
 
