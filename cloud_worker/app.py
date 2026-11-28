@@ -23,6 +23,7 @@ async def analyze(
     solo_mode: bool = Form(True),
     target_fret: int = Form(8),
     transcriber: str = Form("hybrid"),
+    include_stems: bool = Form(True),
 ):
     work_dir = tempfile.mkdtemp(prefix="tabmaker_gpu_")
     try:
@@ -34,6 +35,7 @@ async def analyze(
             work_dir=work_dir,
             solo_mode=solo_mode,
             transcriber=transcriber,
+            include_stems=include_stems,
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"GPU analysis failed: {e}")

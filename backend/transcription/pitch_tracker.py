@@ -13,6 +13,7 @@ from backend.transcription.fingering_optimizer import (
     estimate_key_and_box,
     optimize_tab_fingerings,
 )
+from backend.transcription.lead_isolator import isolate_lead_notes
 
 # Standard 6-String Guitar Tuning Offsets (Strings 1..6: high e -> low E)
 TUNING_OFFSETS = [64, 59, 55, 50, 45, 40]  # E4, B3, G3, D3, A2, E2
@@ -24,6 +25,16 @@ class BendInfo:
     type: str  # "quarter", "half", "full", "1.5", "2.0", "bend_release", "release"
     semitones: float
     target_pitch: int
+
+
+_PASSTHROUGH_META_KEYS = (
+    "lead_prob",
+    "crepe_match",
+    "spectral_centroid_hz",
+    "harmonic_ghost_ratio",
+    "source",
+    "confidence",
+)
 
 
 @dataclass
@@ -57,6 +68,10 @@ class NoteEvent:
             res["slide"] = self.slide
         if self.articulation:
             res["articulation"] = self.articulation
+        for k in _PASSTHROUGH_META_KEYS:
+            val = getattr(self, k, None)
+            if val is not None:
+                res[k] = val
         return res
 
 
@@ -383,13 +398,17 @@ def postprocess_note_events(
     target_fret: Optional[int] = None,
     bpm: float = 120.0,
     neck_priors: Optional[List[Dict[str, Any]]] = None,
+    use_lead_isolator: bool = True,
+    use_multi_box: bool = True,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
-    Shared 6-string cleaning, bend clamping, slide detection, key detection, and Viterbi fingering solver
-    used on both Cloud Worker output and local fallback detections.
+    Shared 6-string cleaning, lead stream isolation, bend clamping, slide detection,
+    key detection, and Viterbi fingering solver used on Cloud Worker and local fallback.
     """
+    filtered_raw = isolate_lead_notes(raw_notes) if use_lead_isolator else raw_notes
+
     events: List[NoteEvent] = []
-    for n in raw_notes:
+    for n in filtered_raw:
         p = int(n.get("p", 60))
         if not (40 <= p <= 88):
             continue
@@ -398,21 +417,23 @@ def postprocess_note_events(
             semis = float(bend.get("semitones", 0.0))
             if semis > MAX_BEND_SEMITONES or semis < 0.35:
                 bend = None
-        events.append(
-            NoteEvent(
-                id=str(n.get("id") or uuid.uuid4().hex[:8]),
-                p=p,
-                t=float(n.get("t", 0.0)),
-                d=max(0.05, float(n.get("d", 0.1))),
-                s=max(1, min(6, int(n.get("s", 1)))),
-                f=max(0, min(24, int(n.get("f", 0)))),
-                velocity=float(n.get("velocity", 0.8)),
-                bend=bend,
-                slide=n.get("slide"),
-                vibrato=bool(n.get("vibrato", False)),
-                articulation=n.get("articulation"),
-            )
+        ev = NoteEvent(
+            id=str(n.get("id") or uuid.uuid4().hex[:8]),
+            p=p,
+            t=float(n.get("t", 0.0)),
+            d=max(0.05, float(n.get("d", 0.1))),
+            s=max(1, min(6, int(n.get("s", 1)))),
+            f=max(0, min(24, int(n.get("f", 0)))),
+            velocity=float(n.get("velocity", 0.8)),
+            bend=bend,
+            slide=n.get("slide"),
+            vibrato=bool(n.get("vibrato", False)),
+            articulation=n.get("articulation"),
         )
+        for meta_key in _PASSTHROUGH_META_KEYS:
+            if meta_key in n and n[meta_key] is not None:
+                setattr(ev, meta_key, n[meta_key])
+        events.append(ev)
 
     clean = deduplicate_same_pitch_notes(events)
     clean = suppress_harmonic_overtones(clean)
@@ -426,6 +447,7 @@ def postprocess_note_events(
         target_fret=target_fret,
         key_info=key_info,
         neck_priors=neck_priors,
+        use_multi_box=use_multi_box,
     )
 
     # Detect slides along the solved strings

@@ -137,8 +137,13 @@ def run_e2e_browser_test():
                 }""")
 
             c1 = _cursor_rect()
-            page.wait_for_timeout(1200)
-            c2 = _cursor_rect()
+            c2 = c1
+            # AlphaTab synth pre-buffers ~1.2-1.5s (and bar 1 may start with a short rest), so wait up to 4.5s for cursor movement
+            for _ in range(18):
+                page.wait_for_timeout(250)
+                c2 = _cursor_rect()
+                if c1 and c2 and ((c1["x"] != c2["x"]) or (c1["y"] != c2["y"]) or (c1["style"] != c2["style"])):
+                    break
             print(f"Tab Synth cursor c1={c1} -> c2={c2}", flush=True)
             assert c1 is not None and c2 is not None, "AlphaTab beat cursor (.at-cursor-beat) missing"
             assert (c1["x"] != c2["x"]) or (c1["y"] != c2["y"]) or (c1["style"] != c2["style"]), (
@@ -146,6 +151,35 @@ def run_e2e_browser_test():
             )
             page.locator("button:has-text('Pause Tab Synth')").click()
             page.locator("button:has-text('Play Tab Synth')").wait_for(state="visible", timeout=5000)
+
+            # Verify Play Audio syncs .at-cursor-beat with <audio> playback and seeking
+            page.locator("button:has-text('▶ Play Audio')").click()
+            page.locator("button:has-text('■ Pause Audio')").wait_for(state="visible", timeout=5000)
+            c_audio_1 = _cursor_rect()
+            page.wait_for_timeout(1200)
+            c_audio_2 = _cursor_rect()
+            # Also explicitly seek mid-solo to verify per-bar tick mapping advances cursor across bars
+            page.evaluate("""() => {
+                const a = document.querySelector('audio');
+                if (a) {
+                    a.currentTime = 4.5;
+                    a.dispatchEvent(new Event('seeked'));
+                }
+            }""")
+            page.wait_for_timeout(300)
+            c_audio_3 = _cursor_rect()
+            print(f"Play Audio cursor c1={c_audio_1} -> c2={c_audio_2} -> seek@4.5s c3={c_audio_3}", flush=True)
+            assert c_audio_1 is not None and c_audio_3 is not None, "AlphaTab beat cursor missing during Play Audio"
+            assert (
+                (c_audio_1["x"] != c_audio_2["x"])
+                or (c_audio_1["y"] != c_audio_2["y"])
+                or (c_audio_1["style"] != c_audio_2["style"])
+                or (c_audio_1["x"] != c_audio_3["x"])
+                or (c_audio_1["y"] != c_audio_3["y"])
+                or (c_audio_1["style"] != c_audio_3["style"])
+            ), f"AlphaTab beat cursor did not move during Play Audio / seek ({c_audio_1} vs {c_audio_2} vs {c_audio_3})"
+            page.locator("button:has-text('■ Pause Audio')").click()
+            page.locator("button:has-text('▶ Play Audio')").wait_for(state="visible", timeout=5000)
 
             # Verify audio source toggles work
             for label in ("Lead Guitar", "Backing Track", "Full Mix"):

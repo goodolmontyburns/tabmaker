@@ -11,6 +11,131 @@ export interface AlphaTexOptions {
   downbeats?: number[];
 }
 
+export interface MeasureBound {
+  barIndex: number;
+  startSec: number;
+  endSec: number;
+  startTick: number;
+  endTick: number;
+}
+
+export const TICKS_PER_QUARTER = 960;
+export const TICKS_PER_BAR_4_4 = 3840;
+
+export function buildRegularizedMeasureBounds(
+  effectiveDur: number,
+  safeTempo: number,
+  downbeats: number[] = [],
+  isGroundTruth: boolean = false
+): MeasureBound[] {
+  const beatDur = 60.0 / Math.max(40, Math.min(240, safeTempo || 120));
+  const expectedBarDur = 4.0 * beatDur;
+  const totalDur = Math.max(effectiveDur, expectedBarDur);
+
+  const rawBounds: { start: number; end: number }[] = [];
+
+  if (!isGroundTruth && downbeats && downbeats.length >= 2) {
+    const sorted = Array.from(
+      new Set(
+        downbeats
+          .map((d) => Number(d))
+          .filter((d) => Number.isFinite(d) && d >= 0 && d <= totalDur + 0.05)
+      )
+    ).sort((a, b) => a - b);
+
+    if (sorted.length >= 2) {
+      const anchors: number[] = [];
+      if (sorted[0] <= 0.35 * expectedBarDur) {
+        anchors.push(0.0);
+      } else {
+        anchors.push(0.0);
+        anchors.push(sorted[0]);
+      }
+
+      for (const db of sorted) {
+        const last = anchors[anchors.length - 1];
+        const gap = db - last;
+        if (gap < 0.68 * expectedBarDur) {
+          continue; // Collapse half-bar / 2-beat over-detections into 4/4 bars
+        }
+        if (gap > 1.75 * expectedBarDur) {
+          const steps = Math.max(2, Math.round(gap / expectedBarDur));
+          const stepDur = gap / steps;
+          for (let k = 1; k < steps; k++) {
+            anchors.push(last + k * stepDur);
+          }
+        }
+        anchors.push(db);
+      }
+
+      while (totalDur - anchors[anchors.length - 1] > 0.25 * expectedBarDur) {
+        const nextAnchor = anchors[anchors.length - 1] + expectedBarDur;
+        anchors.push(Math.min(totalDur, nextAnchor));
+        if (anchors[anchors.length - 1] >= totalDur - 1e-4) break;
+      }
+
+      for (let i = 0; i < anchors.length - 1; i++) {
+        if (anchors[i + 1] - anchors[i] > 0.05) {
+          rawBounds.push({ start: anchors[i], end: anchors[i + 1] });
+        }
+      }
+      const lastEnd = rawBounds.length > 0 ? rawBounds[rawBounds.length - 1].end : 0.0;
+      if (totalDur - lastEnd > 0.05) {
+        rawBounds.push({ start: lastEnd, end: totalDur });
+      }
+    }
+  }
+
+  if (rawBounds.length === 0) {
+    const totalMeasures = isGroundTruth ? 25 : Math.max(1, Math.ceil(totalDur / expectedBarDur));
+    for (let m = 0; m < totalMeasures; m++) {
+      rawBounds.push({ start: m * expectedBarDur, end: (m + 1) * expectedBarDur });
+    }
+  }
+
+  return rawBounds.map((b, idx) => ({
+    barIndex: idx,
+    startSec: b.start,
+    endSec: b.end,
+    startTick: idx * TICKS_PER_BAR_4_4,
+    endTick: (idx + 1) * TICKS_PER_BAR_4_4,
+  }));
+}
+
+export function audioTimeToAlphaTabTick(
+  timeSec: number,
+  barBounds: MeasureBound[],
+  maxScoreTick?: number
+): number {
+  if (!barBounds || barBounds.length === 0) return 0;
+  if (timeSec <= barBounds[0].startSec) return 0;
+
+  const last = barBounds[barBounds.length - 1];
+  const cap = maxScoreTick && maxScoreTick > 0 ? maxScoreTick : last.endTick;
+  if (timeSec >= last.endSec) return cap;
+
+  let lo = 0;
+  let hi = barBounds.length - 1;
+  let matched = last;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const b = barBounds[mid];
+    if (timeSec < b.startSec) {
+      hi = mid - 1;
+    } else if (timeSec >= b.endSec) {
+      lo = mid + 1;
+    } else {
+      matched = b;
+      break;
+    }
+  }
+
+  const barDur = Math.max(0.05, matched.endSec - matched.startSec);
+  const frac = Math.max(0, Math.min(1, (timeSec - matched.startSec) / barDur));
+  const rawTick = Math.floor(matched.startTick + frac * (matched.endTick - matched.startTick));
+  return Math.max(0, Math.min(cap, rawTick));
+}
+
 function decomposeSlotsToRests(slotCount: number, isTriplet: boolean): string[] {
   if (slotCount <= 0) return [];
   const tokens: string[] = [];
@@ -71,7 +196,7 @@ function formatBendEffect(note: NoteItem): string {
   return parts.length > 0 ? `{${parts.join(' ')}}` : '';
 }
 
-export function convertNotesToAlphaTex(
+export function convertNotesToAlphaTexWithBounds(
   notes: NoteItem[],
   title: string = 'Guitar Solo',
   artist: string = 'TabMaker',
@@ -80,7 +205,7 @@ export function convertNotesToAlphaTex(
   isGroundTruth: boolean = false,
   beats: number[] = [],
   downbeats: number[] = []
-): string {
+): { tex: string; barBounds: MeasureBound[] } {
   const safeTempo = Math.max(40, Math.min(240, Math.round(tempo || 120)));
   const beatDur = 60.0 / safeTempo;
   const measureDur = 4.0 * beatDur;
@@ -88,26 +213,7 @@ export function convertNotesToAlphaTex(
   const maxNoteTime = notes.reduce((max, n) => Math.max(max, n.t + n.d), 0);
   const effectiveDur = Math.max(durationSec, maxNoteTime, measureDur);
 
-  // Build explicit measure boundaries [start, end)
-  const measureBounds: { start: number; end: number }[] = [];
-  if (!isGroundTruth && downbeats && downbeats.length >= 2) {
-    if (downbeats[0] > 0.25) {
-      measureBounds.push({ start: 0, end: downbeats[0] });
-    }
-    for (let i = 0; i < downbeats.length - 1; i++) {
-      measureBounds.push({ start: downbeats[i], end: downbeats[i + 1] });
-    }
-    let cursor = downbeats[downbeats.length - 1];
-    while (cursor < effectiveDur - 0.1) {
-      measureBounds.push({ start: cursor, end: cursor + measureDur });
-      cursor += measureDur;
-    }
-  } else {
-    const totalMeasures = isGroundTruth ? 25 : Math.max(1, Math.ceil(effectiveDur / measureDur));
-    for (let m = 0; m < totalMeasures; m++) {
-      measureBounds.push({ start: m * measureDur, end: (m + 1) * measureDur });
-    }
-  }
+  const barBounds = buildRegularizedMeasureBounds(effectiveDur, safeTempo, downbeats, isGroundTruth);
 
   const startMeasureNum = isGroundTruth ? 45 : 1;
   const lines: string[] = [
@@ -121,11 +227,11 @@ export function convertNotesToAlphaTex(
   // Unused beats parameter retained for future sub-beat refinement
   void beats;
 
-  measureBounds.forEach((bound, mIdx) => {
+  barBounds.forEach((bound, mIdx) => {
     const mNum = startMeasureNum + mIdx;
-    const mDur = Math.max(0.4, bound.end - bound.start);
+    const mDur = Math.max(0.25, bound.endSec - bound.startSec);
     const mNotes = notes
-      .filter((n) => n.t >= bound.start - 0.03 && n.t < bound.end - 0.03)
+      .filter((n) => n.t >= bound.startSec - 0.03 && n.t < bound.endSec - 0.03)
       .sort((a, b) => a.t - b.t);
 
     const isPickup = isGroundTruth && mNum === 45;
@@ -162,7 +268,7 @@ export function convertNotesToAlphaTex(
     // Compare 16th-note grid (16 slots) vs triplet/shuffle grid (12 slots)
     const calcResidual = (gridN: number) =>
       clusters.reduce((acc, c) => {
-        const rel = Math.max(0, Math.min(0.999, (c.t - bound.start) / mDur));
+        const rel = Math.max(0, Math.min(0.999, (c.t - bound.startSec) / mDur));
         const nearest = Math.round(rel * gridN) / gridN;
         return acc + Math.abs(rel - nearest);
       }, 0);
@@ -175,7 +281,7 @@ export function convertNotesToAlphaTex(
     // Map clusters to unique slot indices 0..gridN-1
     const slotted = new Map<number, NoteItem[]>();
     clusters.forEach((c) => {
-      const rel = Math.max(0, Math.min(0.999, (c.t - bound.start) / mDur));
+      const rel = Math.max(0, Math.min(0.999, (c.t - bound.startSec) / mDur));
       let slot = Math.min(gridN - 1, Math.max(0, Math.round(rel * gridN)));
       while (slotted.has(slot) && slot < gridN - 1) {
         slot++;
@@ -232,5 +338,27 @@ export function convertNotesToAlphaTex(
     lines.push(`${tokens.join(' ')} |`);
   });
 
-  return lines.join('\n');
+  return { tex: lines.join('\n'), barBounds };
+}
+
+export function convertNotesToAlphaTex(
+  notes: NoteItem[],
+  title: string = 'Guitar Solo',
+  artist: string = 'TabMaker',
+  tempo: number = 120,
+  durationSec: number = 0,
+  isGroundTruth: boolean = false,
+  beats: number[] = [],
+  downbeats: number[] = []
+): string {
+  return convertNotesToAlphaTexWithBounds(
+    notes,
+    title,
+    artist,
+    tempo,
+    durationSec,
+    isGroundTruth,
+    beats,
+    downbeats
+  ).tex;
 }

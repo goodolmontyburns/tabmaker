@@ -107,6 +107,43 @@ def _sanitize_neck_priors(raw_priors: Any, duration: float) -> List[Dict[str, An
     return priors
 
 
+def _score_and_crop_frames(
+    timestamped_frames: List[Tuple[float, bytes]],
+    top_k: int = 6,
+) -> Tuple[List[Tuple[float, bytes]], List[bytes]]:
+    """
+    Scores extracted frames by sharpness + mid/lower-frame horizontal/diagonal edge density
+    (guitar necks/strings/frets vs dark blurry cutaways), returning top_k pairs of
+    full-context frames and zoomed center/lower-neck crops.
+    """
+    scored = []
+    for t, b in timestamped_frames:
+        try:
+            img = Image.open(io.BytesIO(b)).convert("RGB")
+            w, h = img.size
+            gray = np.asarray(img.convert("L").resize((256, 256)), dtype=np.float32)
+            gx = np.abs(np.diff(gray, axis=1)).mean()
+            gy = np.abs(np.diff(gray, axis=0)).mean()
+            # Focus band around guitarist torso/fretboard region (vertical 25%..85%)
+            mid_gx = np.abs(np.diff(gray[64:216, :], axis=1)).mean()
+            score = float(gx + gy + 1.5 * mid_gx)
+
+            # Create zoomed fretboard crop covering horizontal 10%..90% and vertical 28%..88%
+            crop_box = (int(w * 0.10), int(h * 0.28), int(w * 0.90), int(h * 0.88))
+            crop_img = img.crop(crop_box)
+            buf = io.BytesIO()
+            crop_img.save(buf, format="JPEG", quality=85)
+            scored.append((score, t, b, buf.getvalue()))
+        except Exception:
+            continue
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    selected = sorted(scored[:top_k], key=lambda x: x[1])
+    full_pairs = [(t, b) for _, t, b, _ in selected]
+    crop_bytes = [crop_b for _, _, _, crop_b in selected]
+    return full_pairs, crop_bytes
+
+
 def analyze_video_feasibility(
     video_path: Optional[str],
     duration: float,
@@ -114,7 +151,8 @@ def analyze_video_feasibility(
 ) -> Dict[str, Any]:
     """
     Determines whether cropped solo video shows an active guitarist with visible fretboard,
-    and extracts time-windowed neck position priors via Gemini 4 Argon.
+    filters out blurry/cutaway frames, crops around the neck area, and extracts
+    high-confidence time-windowed neck position priors via Gemini 4 Argon.
     """
     if not video_path or not os.path.exists(video_path):
         return {
@@ -126,7 +164,8 @@ def analyze_video_feasibility(
             "sample_frames": [],
         }
 
-    timestamped_frames = extract_video_frames(video_path, duration=duration, num_frames=6)
+    num_candidates = max(6, min(14, int(round(max(6.0, duration) / 2.2))))
+    timestamped_frames = extract_video_frames(video_path, duration=duration, num_frames=num_candidates)
     frame_bytes = [b for _, b in timestamped_frames]
     if not frame_bytes:
         return {
@@ -146,43 +185,52 @@ def analyze_video_feasibility(
             "reason": f"Static video track / album artwork (motion variance {variance:.2f})",
             "neck_region": None,
             "neck_priors": [],
-            "sample_frames": frame_bytes,
+            "sample_frames": frame_bytes[:6],
         }
 
+    top_pairs, zoomed_crops = _score_and_crop_frames(timestamped_frames, top_k=6)
+    query_frames = zoomed_crops if zoomed_crops else [b for _, b in top_pairs]
+
     if gemini_client and gemini_client.has_valid_key():
-        frame_times_desc = ", ".join(f"Frame {i+1}: t={t:.2f}s" for i, (t, _) in enumerate(timestamped_frames))
-        prompt = f"""Analyze these {len(timestamped_frames)} frames from a {duration:.1f}s guitar solo video ({frame_times_desc}).
-Determine if a guitarist's fretting hand and guitar fretboard inlays (frets 3, 5, 7, 9, 12, 15, 17, etc.) are clearly visible enough to estimate fret position.
+        frame_times_desc = ", ".join(f"Crop {i+1}: t={t:.2f}s" for i, (t, _) in enumerate(top_pairs))
+        prompt = f"""Analyze these {len(query_frames)} zoomed guitarist-torso/fretboard crops from a {duration:.1f}s guitar solo video ({frame_times_desc}).
+Only estimate fret positions when frets, inlays (3, 5, 7, 9, 12, 15, 17), or neck-body joint are genuinely readable.
 
 Return JSON strictly in this schema:
 {{
   "is_live_guitar": true,
-  "neck_region": "frets 7-12",
+  "confidence": 0.85,
+  "neck_region": "frets 7-11",
   "neck_priors": [
-    {{"t_start": 0.0, "t_end": 12.0, "min_fret": 7, "max_fret": 11}}
+    {{"t_start": 0.0, "t_end": 12.0, "min_fret": 7, "max_fret": 11, "confidence": 0.85}}
   ],
-  "reason": "Brief observation of hand position or why fretboard is not visible"
+  "reason": "Brief observation of hand position vs inlays/body joint, or why fretboard is not readable"
 }}
-If the video is an album cover, lyric video, crowd shot, fast-cut music video, or the fretboard cannot be read reliably, set "is_live_guitar": false and "neck_priors": []."""
+If the shot shows only a face, keyboard, back of the neck, audience, dark blur, or unclear inlays, set "is_live_guitar": false, "confidence": 0.2, and "neck_priors": []."""
 
         res = gemini_client.generate_content(
             prompt=prompt,
-            image_bytes_list=frame_bytes,
+            image_bytes_list=query_frames,
             model=GeminiClient.DEFAULT_FAST_MODEL,
             temperature=0.0,
         )
         if res.get("success"):
             try:
                 parsed = json.loads(_strip_json_fences(res.get("raw_text", "{}")))
-                is_live = bool(parsed.get("is_live_guitar", False))
-                priors = _sanitize_neck_priors(parsed.get("neck_priors", []), duration) if is_live else []
+                overall_conf = float(parsed.get("confidence", 0.8 if parsed.get("is_live_guitar") else 0.0))
+                is_live = bool(parsed.get("is_live_guitar", False)) and overall_conf >= 0.70
+                raw_priors = [
+                    p for p in (parsed.get("neck_priors") or [])
+                    if isinstance(p, dict) and float(p.get("confidence", overall_conf)) >= 0.75
+                ]
+                priors = _sanitize_neck_priors(raw_priors, duration) if is_live else []
                 return {
                     "is_live_guitar": is_live,
-                    "mode": "multimodal_video" if is_live else "theory_audio",
+                    "mode": "multimodal_video" if (is_live and priors) else "theory_audio",
                     "reason": parsed.get("reason", f"Analyzed via {res.get('model_used', 'gemini-4-argon')}"),
                     "neck_region": parsed.get("neck_region"),
                     "neck_priors": priors,
-                    "sample_frames": frame_bytes,
+                    "sample_frames": query_frames,
                 }
             except Exception:
                 pass
@@ -193,5 +241,5 @@ If the video is an album cover, lyric video, crowd shot, fast-cut music video, o
         "reason": f"Motion detected (variance {variance:.2f}); using audio + theory solver",
         "neck_region": None,
         "neck_priors": [],
-        "sample_frames": frame_bytes,
+        "sample_frames": query_frames[:6],
     }

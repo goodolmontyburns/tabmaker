@@ -138,17 +138,19 @@ def run_transcription_pipeline(
     )
     neck_priors = video_info.get("neck_priors") or []
 
-    # 4. 6-String Key-Aware & Video-Prior Viterbi Solving
+    # 4. 6-String Key-Aware & Video-Prior Multi-Box Viterbi Solving + Lead Isolator
     _set_job(job_id, "Solving 6-string fretboard fingerings & bends...", 75)
     solved_notes, key_info = postprocess_note_events(
         raw_notes,
         target_fret=target_fret,
         bpm=bpm,
         neck_priors=neck_priors,
+        use_lead_isolator=True,
+        use_multi_box=True,
     )
     detected_key = key_info["key"]
 
-    # 5. Gemini 4 Argon Fast Multimodal Audio+Tab Polish
+    # 5. Gemini 4 Argon Fast Multimodal Audio+Tab Polish (winning mode from val ablation: "full")
     _set_job(job_id, "Polishing tablature with Gemini 4...", 88)
     polished_notes = solved_notes
     ai_applied = False
@@ -167,6 +169,7 @@ def run_transcription_pipeline(
             video_info=video_info,
             gemini_client=gemini_client,
             deep_polish=False,
+            copilot_mode="full",
         )
         if polish_res.get("success"):
             polished_notes = polish_res.get("notes", solved_notes)
@@ -430,6 +433,7 @@ async def polish_session_tab(
         bpm=bpm,
         gemini_client=client,
         deep_polish=True,
+        copilot_mode="verifier",
     )
 
     if polish_result.get("success"):

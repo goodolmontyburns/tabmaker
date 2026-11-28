@@ -239,9 +239,9 @@ def _extract_notes_basic_pitch(guitar_path: str) -> List[Dict[str, Any]]:
     _, midi_data, _ = predict(
         guitar_path,
         model_or_model_path=model_path,
-        onset_threshold=0.55,
-        frame_threshold=0.36,
-        minimum_note_length=50.0,
+        onset_threshold=0.45,
+        frame_threshold=0.33,
+        minimum_note_length=45.0,
         minimum_frequency=80.0,
         maximum_frequency=1350.0,
     )
@@ -306,10 +306,37 @@ def _median_conf(c_times: np.ndarray, c_conf: np.ndarray, t_start: float, dur: f
     return float(np.median(c_conf[mask]))
 
 
+def _crepe_note_match(
+    c_times: np.ndarray,
+    c_midi: np.ndarray,
+    c_conf: np.ndarray,
+    t_start: float,
+    dur: float,
+    pitch: int,
+) -> float:
+    if len(c_times) == 0:
+        return 0.5
+    mask = (c_times >= t_start) & (c_times <= t_start + dur)
+    total = int(np.sum(mask))
+    if total == 0:
+        return 0.0
+    sub_m = c_midi[mask]
+    sub_c = c_conf[mask]
+    voiced = (~np.isnan(sub_m)) & (sub_c >= 0.40)
+    if not np.any(voiced):
+        return 0.0
+    matched = voiced & (sub_m >= pitch - 1.35) & (sub_m <= pitch + 3.8)
+    exact_ish = voiced & (np.abs(sub_m - pitch) <= 1.35)
+    # Give full credit for exact pitch match, partial credit if tracking a bend upward from pitch
+    score = (np.sum(exact_ish) + 0.7 * np.sum(matched & ~exact_ish)) / float(total)
+    return float(min(1.0, score))
+
+
 def _combine_hybrid_notes(
     bp_notes: List[Dict[str, Any]],
     mt3_notes: List[Dict[str, Any]],
     c_times: np.ndarray,
+    c_midi: np.ndarray,
     c_conf: np.ndarray,
 ) -> List[Dict[str, Any]]:
     combined: List[Dict[str, Any]] = []
@@ -322,21 +349,153 @@ def _combine_hybrid_notes(
 
     for bp_n in bp_notes:
         conf = _median_conf(c_times, c_conf, bp_n["t"], bp_n["d"])
+        cmatch = _crepe_note_match(c_times, c_midi, c_conf, bp_n["t"], bp_n["d"], int(bp_n["p"]))
         vel = float(bp_n.get("velocity", 0.7))
-        if (_has_mt3_support(bp_n) and conf >= 0.30) or (vel >= 0.56 and conf >= 0.50 and bp_n["d"] >= 0.075):
+        mt3_ok = _has_mt3_support(bp_n)
+        bp_n["crepe_match"] = round(cmatch, 3)
+        bp_n["crepe_median_conf"] = round(conf, 3)
+        bp_n["mt3_supported"] = mt3_ok
+        if (mt3_ok and (conf >= 0.25 or cmatch >= 0.20)) or cmatch >= 0.36 or (vel >= 0.54 and conf >= 0.42 and bp_n["d"] >= 0.06):
             combined.append(bp_n)
 
-    # Recover high-confidence YourMT3 guitar-program notes missed by Basic Pitch
+    # Recover YourMT3 guitar-program notes missed by Basic Pitch
     for m in mt3_notes:
         if not (24 <= int(m.get("program", 0)) <= 31):
             continue
         conf = _median_conf(c_times, c_conf, m["t"], m["d"])
-        if float(m.get("velocity", 0.0)) >= 0.50 and conf >= 0.48:
+        cmatch = _crepe_note_match(c_times, c_midi, c_conf, m["t"], m["d"], int(m["p"]))
+        m["crepe_match"] = round(cmatch, 3)
+        m["crepe_median_conf"] = round(conf, 3)
+        m["mt3_supported"] = True
+        if (float(m.get("velocity", 0.0)) >= 0.45 and conf >= 0.42) or cmatch >= 0.42:
             covered = any(abs(c["t"] - m["t"]) <= 0.10 and abs(c["p"] - m["p"]) <= 1 for c in combined)
             if not covered:
                 combined.append(m)
 
     return _deduplicate_same_pitch(combined)
+
+
+def _rescue_crepe_contour_notes(
+    existing_notes: List[Dict[str, Any]],
+    c_times: np.ndarray,
+    c_midi: np.ndarray,
+    c_conf: np.ndarray,
+) -> List[Dict[str, Any]]:
+    """Recovers sustained/legato lead notes visible in TorchCREPE but missed by note detectors."""
+    if len(c_times) < 20:
+        return existing_notes
+    rescued = list(existing_notes)
+    dt_step = float(np.median(np.diff(c_times))) if len(c_times) > 1 else 0.005
+    min_frames = max(12, int(round(0.085 / max(0.002, dt_step))))
+
+    valid = (~np.isnan(c_midi)) & (c_conf >= 0.72) & (c_midi >= 44.5) & (c_midi <= 88.5)
+    n_len = len(valid)
+    i = 0
+    while i < n_len:
+        if not valid[i]:
+            i += 1
+            continue
+        anchor_p = int(round(float(c_midi[i])))
+        j = i + 1
+        while j < n_len and valid[j]:
+            # Allow upward bend drift (+3.8st) or stay within +-1.2st of anchor
+            dp = float(c_midi[j]) - anchor_p
+            if -1.2 <= dp <= 3.8:
+                j += 1
+            else:
+                break
+        if j - i >= min_frames:
+            t_s = float(c_times[i])
+            t_e = float(c_times[j - 1])
+            dur = max(0.085, t_e - t_s)
+            overlaps = any(
+                min(t_e, en["t"] + en["d"]) - max(t_s, en["t"]) > min(0.05, 0.35 * dur)
+                for en in existing_notes
+            )
+            if not overlaps:
+                sub_m = c_midi[i:j]
+                q1 = max(1, len(sub_m) // 4)
+                base_p = int(round(float(np.median(sub_m[:q1]))))
+                if 45 <= base_p <= 88:
+                    rescued.append({
+                        "id": uuid.uuid4().hex[:8],
+                        "p": base_p,
+                        "t": round(t_s, 4),
+                        "d": round(dur, 4),
+                        "velocity": float(min(0.95, max(0.65, np.median(c_conf[i:j])))),
+                        "program": 27,
+                        "source": "crepe_rescue",
+                        "crepe_match": 1.0,
+                        "crepe_median_conf": round(float(np.median(c_conf[i:j])), 3),
+                        "mt3_supported": False,
+                    })
+        i = j
+
+    return _deduplicate_same_pitch(rescued)
+
+
+def _attach_spectral_and_onset_features(
+    notes: List[Dict[str, Any]],
+    y: np.ndarray,
+    sr: int,
+    onset_env: np.ndarray,
+    onset_times: np.ndarray,
+    c_times: np.ndarray,
+    c_midi: np.ndarray,
+    c_conf: np.ndarray,
+) -> None:
+    if not notes or len(y) < 512:
+        return
+    n_fft = 4096
+    hop = 256
+    S = np.abs(librosa.stft(y, n_fft=n_fft, hop_length=hop))
+    stft_times = librosa.times_like(S, sr=sr, hop_length=hop)
+    hz_per_bin = float(sr) / float(n_fft)
+    n_bins = S.shape[0]
+
+    pos_onsets = onset_env[onset_env > 0]
+    med_onset = float(np.median(pos_onsets)) if len(pos_onsets) else 1.0
+
+    for n in notes:
+        t_val = float(n["t"])
+        dur = float(n["d"])
+        p = int(n["p"])
+        f0 = 440.0 * (2.0 ** ((p - 69.0) / 12.0))
+
+        # CREPE match features (ensures crepe_rescue and fused notes always have both)
+        if "crepe_match" not in n:
+            n["crepe_match"] = round(_crepe_note_match(c_times, c_midi, c_conf, t_val, dur, p), 3)
+        if "crepe_median_conf" not in n:
+            n["crepe_median_conf"] = round(_median_conf(c_times, c_conf, t_val, dur), 3)
+
+        # Onset flux ratio
+        om = (onset_times >= t_val - 0.045) & (onset_times <= t_val + 0.045)
+        o_peak = float(np.max(onset_env[om])) if np.any(om) else 0.0
+        n["onset_flux_ratio"] = round(o_peak / max(1e-6, med_onset), 3)
+
+        # STFT harmonic centroid & subharmonic ghost ratio over attack/sustain window
+        sm = (stft_times >= t_val) & (stft_times <= t_val + min(dur, 0.25))
+        if not np.any(sm):
+            idx_nearest = int(np.argmin(np.abs(stft_times - t_val))) if len(stft_times) else 0
+            spec = S[:, idx_nearest]
+        else:
+            spec = np.mean(S[:, sm], axis=1)
+
+        def _band_energy(freq_hz: float) -> float:
+            b = int(round(freq_hz / hz_per_bin))
+            if b < 1 or b >= n_bins:
+                return 0.0
+            lo, hi = max(1, b - 1), min(n_bins, b + 2)
+            return float(np.max(spec[lo:hi]))
+
+        e_sub = _band_energy(0.5 * f0)
+        harm_e = np.array([_band_energy(k * f0) for k in range(1, 7)], dtype=np.float64)
+        harm_freqs = np.arange(1, 7, dtype=np.float64) * f0
+        e_fund = float(harm_e[0])
+        total_e = float(np.sum(harm_e))
+
+        n["harmonic_ghost_ratio"] = round(e_sub / max(1e-6, e_fund), 3) if e_fund > 0 else 0.0
+        n["spectral_centroid_hz"] = round(float(np.sum(harm_e * harm_freqs) / total_e), 1) if total_e > 0 else round(f0, 1)
 
 
 def _fuse_bends_and_articulations(
@@ -383,7 +542,7 @@ def _fuse_bends_and_articulations(
             if -0.05 <= gap <= 0.08 and 1 <= jump <= 3:
                 o1 = _onset_peak(curr["t"])
                 o2 = _onset_peak(nxt["t"])
-                if o1 > 0 and o2 < 0.45 * o1:
+                if o1 > 0 and o2 < 0.50 * o1:
                     curr["d"] = max(curr["d"], (nxt["t"] + nxt["d"]) - curr["t"])
                     curr["bend"] = _classify_upward_bend(float(jump), curr["p"])
                     if nxt.get("vibrato"):
@@ -394,6 +553,7 @@ def _fuse_bends_and_articulations(
         fused.append(curr)
         i += 1
 
+    _attach_spectral_and_onset_features(fused, y, sr, onset_env, onset_times, c_times, c_midi, c_conf)
     return fused
 
 
@@ -438,6 +598,7 @@ def analyze_audio_pipeline(
     work_dir: str,
     solo_mode: bool = True,
     transcriber: str = "hybrid",
+    include_stems: bool = True,
 ) -> Dict[str, Any]:
     state = warmup_models()
 
@@ -475,7 +636,7 @@ def analyze_audio_pipeline(
 
     backing_stem_path = os.path.join(work_dir, "backing.wav")
     has_isolated_stem = guitar_stem_path != cropped_wav_path and os.path.exists(guitar_stem_path)
-    if has_isolated_stem:
+    if has_isolated_stem and include_stems:
         _build_backing_wav(cropped_wav_path, guitar_stem_path, backing_stem_path)
     else:
         backing_stem_path = cropped_wav_path
@@ -485,13 +646,14 @@ def analyze_audio_pipeline(
     guitar_rms = float(np.sqrt(np.mean(np.square(g_y)))) if len(g_y) else 0.0
     mix_rms = float(np.sqrt(np.mean(np.square(m_y)))) if len(m_y) else 1.0
 
-    # Peak-normalize a transcription copy so quiet vintage mixes don't under-trigger
+    # Percentile-targeted normalization so single outlier transients don't block quiet stems
     transcribe_wav_path = guitar_stem_path
-    peak_g = float(np.max(np.abs(g_y))) if len(g_y) else 0.0
-    if 0.002 < peak_g < 0.50:
-        gain = min(12.0, 0.85 / peak_g)
-        transcribe_wav_path = os.path.join(work_dir, "guitar_norm.wav")
-        sf.write(transcribe_wav_path, np.clip(g_y * gain, -1.0, 1.0), sr_g, subtype="PCM_16")
+    p99_g = float(np.percentile(np.abs(g_y), 99)) if len(g_y) else 0.0
+    if p99_g > 0.001 and (guitar_rms < 0.08 or p99_g < 0.45):
+        gain = min(12.0, 0.72 / p99_g)
+        if gain > 1.15:
+            transcribe_wav_path = os.path.join(work_dir, "guitar_norm.wav")
+            sf.write(transcribe_wav_path, np.clip(g_y * gain, -0.98, 0.98), sr_g, subtype="PCM_16")
 
     # 3. Continuous TorchCREPE pitch contour (5ms)
     try:
@@ -500,7 +662,7 @@ def analyze_audio_pipeline(
         print(f"TorchCREPE warning: {e}")
         c_times, c_midi, c_conf = np.array([]), np.array([]), np.array([])
 
-    # 4. Guitar multi-pitch transcription (hybrid | basic_pitch | yourmt3)
+    # 4. Guitar multi-pitch transcription (hybrid | basic_pitch | yourmt3) + CREPE contour rescue
     mode = (transcriber or "hybrid").lower()
     if mode == "basic_pitch":
         raw_notes = _extract_notes_basic_pitch(transcribe_wav_path)
@@ -509,7 +671,10 @@ def analyze_audio_pipeline(
     else:
         bp_notes = _extract_notes_basic_pitch(transcribe_wav_path)
         mt3_notes = _extract_notes_mt3(transcribe_wav_path)
-        raw_notes = _combine_hybrid_notes(bp_notes, mt3_notes, c_times, c_conf)
+        raw_notes = _combine_hybrid_notes(bp_notes, mt3_notes, c_times, c_midi, c_conf)
+
+    if solo_mode:
+        raw_notes = _rescue_crepe_contour_notes(raw_notes, c_times, c_midi, c_conf)
 
     fused_notes = _fuse_bends_and_articulations(raw_notes, transcribe_wav_path, c_times, c_midi, c_conf)
 
@@ -527,6 +692,6 @@ def analyze_audio_pipeline(
             "mix_rms": round(mix_rms, 5),
             "guitar_to_mix_ratio": round(guitar_rms / max(1e-6, mix_rms), 3),
         },
-        "guitar_stem_b64": _encode_wav_to_b64(guitar_stem_path),
-        "backing_stem_b64": _encode_wav_to_b64(backing_stem_path),
+        "guitar_stem_b64": _encode_wav_to_b64(guitar_stem_path) if include_stems else "",
+        "backing_stem_b64": _encode_wav_to_b64(backing_stem_path) if include_stems else "",
     }

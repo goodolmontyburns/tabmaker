@@ -133,6 +133,8 @@ def state_cost(
     target_fret: Optional[int] = None,
     box1_fret: int = 8,
     neck_priors: Optional[List[Dict[str, Any]]] = None,
+    spectral_centroid_hz: Optional[float] = None,
+    use_multi_box: bool = True,
 ) -> float:
     """Biomechanical static preference cost for playing pitch at (string s, fret f)."""
     cost = 0.0
@@ -142,7 +144,7 @@ def state_cost(
         if f == 0:
             return 10000.0  # Physically impossible to bend an open string up on standard guitar
         if f <= 2:
-            cost += 12.0  # Very stiff tension near nut
+            cost += 12.0 if not use_multi_box else 10.0  # Very stiff tension near nut
         if s == 6:
             cost += 15.0  # Rarely bend wound low E string in solos
         elif s in (1, 2, 3) and bend_semitones >= 1.5:
@@ -150,8 +152,8 @@ def state_cost(
 
     # 2. Open string slight penalty when target box is mid/high neck (harder to vibrato)
     anchor = target_fret if target_fret is not None else box1_fret
-    if f == 0 and anchor >= 4:
-        cost += 5.5
+    if f == 0 and anchor >= (3 if use_multi_box else 4):
+        cost += 4.5 if use_multi_box else 5.5
 
     # 3. Video neck-prior window (highest authority when fretboard is visible)
     win = _active_neck_window(t, neck_priors)
@@ -163,7 +165,7 @@ def state_cost(
             dist = min_f - f if f < min_f else f - max_f
             cost += dist * 2.2
     else:
-        # 4. Ergonomic box anchoring using user target_fret or key's box1 / octave box
+        # 4. Ergonomic box anchoring using user target_fret or Multi-Box / Box-1 anchor
         upper_box = box1_fret + 12 if box1_fret <= 10 else box1_fret
         if target_fret is not None:
             if target_fret <= f <= target_fret + 4:
@@ -172,6 +174,13 @@ def state_cost(
                 cost -= 3.0
             else:
                 cost += min(abs(f - (target_fret + 1.5)), abs(f - (upper_box + 1.5)) + 3.0) * 0.65
+        elif use_multi_box:
+            if box1_fret <= f <= box1_fret + 4:
+                cost -= 3.2
+            elif pitch >= 78 and upper_box <= f <= upper_box + 4:
+                cost -= 2.8
+            else:
+                cost += min(abs(f - (box1_fret + 2.0)), abs(f - box1_fret)) * 0.75
         else:
             if box1_fret <= f <= box1_fret + 4:
                 cost -= 3.0
@@ -180,9 +189,25 @@ def state_cost(
             else:
                 cost += min(abs(f - (box1_fret + 1.5)), abs(f - (upper_box + 1.5))) * 0.6
 
-    # 5. Mild preference against playing very high frets (>17) on wound strings 5/6 (muddy timbre)
-    if s in (5, 6) and f > 15:
-        cost += 4.5 + (f - 15) * 0.8
+    # 5. String register ergonomics & spectral centroid timbre tie-breaker
+    if use_multi_box:
+        if s == 6 and pitch >= 50:
+            cost += 2.6 + max(0, f - 7) * 0.8
+        elif s == 5 and f > 8:
+            cost += 1.8 + (f - 8) * 0.65
+        elif s in (2, 3, 4):
+            cost -= 0.45
+
+        if spectral_centroid_hz and spectral_centroid_hz > 0:
+            f0 = 440.0 * (2.0 ** ((pitch - 69.0) / 12.0))
+            ratio = float(spectral_centroid_hz) / max(1.0, f0)
+            if ratio <= 1.92 and s in (1, 2):
+                cost -= 0.45
+            elif ratio >= 2.12 and s in (3, 4, 5):
+                cost -= 0.45
+    else:
+        if s in (5, 6) and f > 15:
+            cost += 4.5 + (f - 15) * 0.8
 
     return cost
 
@@ -196,6 +221,9 @@ def transition_cost(
     t2: float,
     is_simultaneous: bool = False,
     prev_slide: Optional[str] = None,
+    p1: int = 60,
+    p2: int = 60,
+    use_multi_box: bool = True,
 ) -> float:
     """Calculates physical hand transition cost between consecutive notes."""
     dt = max(0.001, t2 - t1)
@@ -206,7 +234,6 @@ def transition_cost(
     if is_simultaneous or dt < 0.05:
         if s1 == s2:
             return 10000.0
-        # Open strings can combine easily with fretted notes; otherwise cap stretch <= 4 frets
         if f1 > 0 and f2 > 0 and df > 4:
             return 600.0 * (df - 4)
         return ds * 1.4 + (0.0 if (f1 == 0 or f2 == 0) else df * 1.6)
@@ -217,6 +244,9 @@ def transition_cost(
 
     # Rapid sequential notes (dt < 0.24s) -> Strict 4-fret hand-span guard
     if dt < 0.24:
+        # Decouple forced low E2..B2 accompaniment hits from dragging upper-neck melody down
+        if use_multi_box and p1 <= 47 and p2 - p1 >= 10:
+            return df * 0.45 + ds * 0.6
         if f1 > 0 and f2 > 0 and df > 4:
             return 800.0 * (df - 4) + ds * 2.0
         return (0.0 if (f1 == 0 or f2 == 0) else df * 1.35) + ds * 1.1
@@ -229,16 +259,106 @@ def transition_cost(
     return df * 0.22 + ds * 0.35
 
 
+def _select_phrase_boxes(
+    sorted_notes: List[Any],
+    tonic_pc: int,
+) -> List[int]:
+    """
+    Segments a solo into musical phrases (>= 0.55s rests) and selects an ergonomic
+    CAGED/Blues fretboard box per phrase via phrase-level DP over (e6, a5, B.B., rel-minor, open).
+    """
+    raw_anchors = [
+        (tonic_pc - 4) % 12,
+        ((tonic_pc - 4) % 12) + 12,
+        (tonic_pc - 9) % 12,
+        ((tonic_pc - 9) % 12) + 12,
+        (tonic_pc - 4 + 2) % 12,
+        (tonic_pc - 4 - 3) % 12,
+        (tonic_pc - 9 - 3) % 12,
+        0,
+    ]
+    anchors = sorted({a for a in raw_anchors if 0 <= a <= 15})
+    if not sorted_notes:
+        return []
+
+    phrases: List[List[int]] = []
+    curr = [0]
+    for i in range(1, len(sorted_notes)):
+        t_curr = float(_get_note_field(sorted_notes[i], "t", 0.0))
+        t_prev = float(_get_note_field(sorted_notes[i - 1], "t", 0.0))
+        d_prev = float(_get_note_field(sorted_notes[i - 1], "d", 0.1))
+        if (t_curr - (t_prev + d_prev)) >= 0.55 and len(curr) >= 3:
+            phrases.append(curr)
+            curr = [i]
+        else:
+            curr.append(i)
+    phrases.append(curr)
+
+    phrase_scores: List[Dict[int, float]] = []
+    for ph in phrases:
+        ph_p = [int(_get_note_field(sorted_notes[i], "p", 60)) for i in ph]
+        p90 = float(np.percentile(ph_p, 90))
+        scores: Dict[int, float] = {}
+        for a in anchors:
+            tot = 0.0
+            for p in ph_p:
+                best_d = 99.0
+                for s, f in get_candidate_voicings(p):
+                    dist = 0.0 if (a <= f <= a + 4) else min(abs(f - a), abs(f - (a + 4)))
+                    s_pen = 1.6 if (s == 6 and p >= 50) else (0.7 if (s == 5 and f > 8) else 0.0)
+                    best_d = min(best_d, dist * 1.15 + s_pen)
+                tot += best_d
+            avg_tot = tot / max(1, len(ph))
+            if 2 <= a <= 8:
+                avg_tot -= 1.8 * 0.45
+            if p90 <= 74.0 and a > 9:
+                avg_tot += 0.32 * (a - 9)
+            scores[a] = avg_tot
+        phrase_scores.append(scores)
+
+    dp_ph = [{a: phrase_scores[0][a] for a in anchors}]
+    bp_ph: List[Dict[int, int]] = [{}]
+    for pi in range(1, len(phrases)):
+        cur_dp: Dict[int, float] = {}
+        cur_bp: Dict[int, int] = {}
+        for a in anchors:
+            best_v = float("inf")
+            best_prev = anchors[0]
+            for pa in anchors:
+                v = dp_ph[pi - 1][pa] + 0.25 * abs(a - pa) + phrase_scores[pi][a]
+                if v < best_v:
+                    best_v = v
+                    best_prev = pa
+            cur_dp[a] = best_v
+            cur_bp[a] = best_prev
+        dp_ph.append(cur_dp)
+        bp_ph.append(cur_bp)
+
+    chosen_last = min(anchors, key=lambda a: dp_ph[-1][a])
+    chosen = [chosen_last]
+    for pi in range(len(phrases) - 1, 0, -1):
+        chosen.append(bp_ph[pi][chosen[-1]])
+    chosen.reverse()
+
+    per_note_anchor = [chosen[0]] * len(sorted_notes)
+    for pi, ph in enumerate(phrases):
+        for idx in ph:
+            per_note_anchor[idx] = chosen[pi]
+    return per_note_anchor
+
+
 def optimize_tab_fingerings(
     notes: List[Any],
     target_fret: Optional[int] = None,
     key_info: Optional[Dict[str, Any]] = None,
     neck_priors: Optional[List[Dict[str, Any]]] = None,
     default_box: Optional[int] = None,
+    use_multi_box: bool = True,
 ) -> List[Any]:
     """
     Globally optimal 6-string (string, fret) assignment via Viterbi Dynamic Programming.
-    Respects user target_fret, detected key boxes, bend physics, and optional video neck priors.
+    Respects user target_fret, phrase-aware CAGED/Blues boxes, bend physics, spectral timbre,
+    and optional video neck priors.
     """
     if not notes:
         return []
@@ -249,6 +369,13 @@ def optimize_tab_fingerings(
 
     sorted_notes = sorted(notes, key=lambda n: float(_get_note_field(n, "t", 0.0)))
     N = len(sorted_notes)
+
+    use_phrase_anchors = use_multi_box and (resolved_target is None)
+    note_boxes = (
+        _select_phrase_boxes(sorted_notes, int(resolved_key.get("tonic_pc", 0)))
+        if use_phrase_anchors
+        else [box1_fret] * N
+    )
 
     states_per_note: List[List[Tuple[int, int]]] = []
     for n in sorted_notes:
@@ -269,8 +396,10 @@ def optimize_tab_fingerings(
             has_bend=bool(b0),
             bend_semitones=float(b0.get("semitones", 0.0)) if isinstance(b0, dict) else 0.0,
             target_fret=resolved_target,
-            box1_fret=box1_fret,
+            box1_fret=note_boxes[0],
             neck_priors=neck_priors,
+            spectral_centroid_hz=_get_note_field(n0, "spectral_centroid_hz"),
+            use_multi_box=use_multi_box,
         )
         for (s, f) in states_per_note[0]
     ]
@@ -284,10 +413,12 @@ def optimize_tab_fingerings(
         curr_states = states_per_note[i]
 
         prev_t = float(_get_note_field(prev_note, "t", 0.0))
+        prev_p = int(_get_note_field(prev_note, "p", 60))
         curr_t = float(_get_note_field(curr_note, "t", 0.0))
         curr_p = int(_get_note_field(curr_note, "p", 60))
         curr_bend = _get_note_field(curr_note, "bend")
         prev_slide = _get_note_field(prev_note, "slide")
+        curr_cent = _get_note_field(curr_note, "spectral_centroid_hz")
 
         is_simul = (curr_t - prev_t) < 0.05
         Vi: List[float] = []
@@ -302,14 +433,26 @@ def optimize_tab_fingerings(
                 has_bend=bool(curr_bend),
                 bend_semitones=float(curr_bend.get("semitones", 0.0)) if isinstance(curr_bend, dict) else 0.0,
                 target_fret=resolved_target,
-                box1_fret=box1_fret,
+                box1_fret=note_boxes[i],
                 neck_priors=neck_priors,
+                spectral_centroid_hz=curr_cent,
+                use_multi_box=use_multi_box,
             )
             best_cost = float("inf")
             best_prev = 0
             for p_idx, (ps, pf) in enumerate(prev_states):
                 tc = transition_cost(
-                    ps, pf, prev_t, cs, cf, curr_t, is_simultaneous=is_simul, prev_slide=prev_slide
+                    ps,
+                    pf,
+                    prev_t,
+                    cs,
+                    cf,
+                    curr_t,
+                    is_simultaneous=is_simul,
+                    prev_slide=prev_slide,
+                    p1=prev_p,
+                    p2=curr_p,
+                    use_multi_box=use_multi_box,
                 )
                 total = V[i - 1][p_idx] + tc + sc
                 if total < best_cost:

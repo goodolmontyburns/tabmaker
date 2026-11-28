@@ -1,8 +1,13 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as alphaTab from '@coderline/alphatab';
 import type { NoteItem } from './CleanTabScore';
 import { OFFICIAL_CLAPTON_ALPHATEX } from '../utils/officialClaptonAlphaTex';
-import { convertNotesToAlphaTex } from '../utils/alphaTexConverter';
+import {
+  audioTimeToAlphaTabTick,
+  buildRegularizedMeasureBounds,
+  convertNotesToAlphaTexWithBounds,
+  type MeasureBound,
+} from '../utils/alphaTexConverter';
 
 interface AlphaTabViewerProps {
   notes: NoteItem[];
@@ -45,9 +50,27 @@ export const AlphaTabViewer: React.FC<AlphaTabViewerProps> = ({
 
   const safeTempo = isGroundTruth ? 131 : Math.max(40, Math.min(240, Math.round(tempo || 120)));
 
-  const currentAlphaTex = isGroundTruth && activeTabMode === 'official'
-    ? OFFICIAL_CLAPTON_ALPHATEX
-    : convertNotesToAlphaTex(notes, title, 'TabMaker', safeTempo, duration, isGroundTruth, beats, downbeats);
+  const { tex: currentAlphaTex, barBounds } = useMemo(() => {
+    if (isGroundTruth && activeTabMode === 'official') {
+      return {
+        tex: OFFICIAL_CLAPTON_ALPHATEX,
+        barBounds: buildRegularizedMeasureBounds(duration > 0 ? duration : 44.0, 131, [], true),
+      };
+    }
+    return convertNotesToAlphaTexWithBounds(
+      notes,
+      title,
+      'TabMaker',
+      safeTempo,
+      duration,
+      isGroundTruth,
+      beats,
+      downbeats
+    );
+  }, [notes, title, safeTempo, duration, isGroundTruth, activeTabMode, beats, downbeats]);
+
+  const barBoundsRef = useRef<MeasureBound[]>(barBounds);
+  barBoundsRef.current = barBounds;
 
   useEffect(() => {
     if (!containerRef.current) return;
@@ -134,11 +157,14 @@ export const AlphaTabViewer: React.FC<AlphaTabViewerProps> = ({
     const syncCursorToAudio = () => {
       if (isSynthPlayingRef.current) return;
       const api = apiRef.current;
-      const totalDur = Math.max(duration || audio.duration || 1, 0.5);
-      if (api && scoreEndTickRef.current > 0) {
-        const ratio = Math.max(0, Math.min(1, audio.currentTime / totalDur));
+      if (api) {
+        const tick = audioTimeToAlphaTabTick(
+          audio.currentTime,
+          barBoundsRef.current,
+          scoreEndTickRef.current > 0 ? scoreEndTickRef.current : undefined
+        );
         try {
-          api.tickPosition = Math.floor(ratio * scoreEndTickRef.current);
+          api.tickPosition = tick;
         } catch {
           // Ignore while player initializes
         }
@@ -165,6 +191,10 @@ export const AlphaTabViewer: React.FC<AlphaTabViewerProps> = ({
     audio.addEventListener('pause', handlePause);
     audio.addEventListener('ended', handlePause);
     audio.addEventListener('seeked', handleSeeked);
+    audio.addEventListener('timeupdate', handleSeeked);
+    if (!audio.paused && !audio.ended) {
+      handlePlay();
+    }
 
     return () => {
       if (rafId) cancelAnimationFrame(rafId);
@@ -172,6 +202,7 @@ export const AlphaTabViewer: React.FC<AlphaTabViewerProps> = ({
       audio.removeEventListener('pause', handlePause);
       audio.removeEventListener('ended', handlePause);
       audio.removeEventListener('seeked', handleSeeked);
+      audio.removeEventListener('timeupdate', handleSeeked);
     };
   }, [audioRef?.current, duration]);
 
